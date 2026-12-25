@@ -92,6 +92,8 @@ class Event:
     onset: float | None = None                      # the model's onset in the bar (quarters) and its confidence
     onset_p: float = 0.0
     dist: dict | None = None                        # the model's onset / tuplet distributions (joint decoding)
+    at: Fraction | None = None                      # its exact start in the bar, where the page settles it (_by_place)
+    seen: tuple | None = None                       # where the head is on the page, and the model's own onset and confidence
 
 
 def _real(rd: Reading, si: int) -> bool:
@@ -369,7 +371,8 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
                       chord=r.get("chord", 0) > 0.5, grace=r["grace"]["v"], tup=r["tup"]["v"], step=step,
                       octave=octv, alter=alt, tie=r.get("tie", 0) > 0.5, unpitched=cur == "perc",
                       si=s.i, stem=s.attrs.get("stem_dir") if s.attrs.get("stem_dir") in ("up", "down") else "",
-                      onset=r.get("onset"), onset_p=r.get("onset_p", 0.0), dist=_dists(r))
+                      onset=r.get("onset"), onset_p=r.get("onset_p", 0.0), dist=_dists(r),
+                      seen=(s.cx, s.cy, r.get("onset") or 0.0, r.get("onset_p", 0.0)))
             events.append(e)
         elif f == "rest":
             events.append(Event(x=s.cx, kind="rest", typ=_type_of(c), dots=r["dots"]["v"], voice=r["voice"]["v"],
@@ -500,7 +503,7 @@ def _voices(events: list[Event], sp: float, single_staff_part: bool = True,
             e.dur = Fraction(0) if e.grace != "none" else _duration(e.typ, e.dots, e.tup)
             if ONSET_GAPS and e.grace == "none" and e.onset is not None and e.onset_p >= ONSET_P:
                 # the model's onset places the event; the running sum of durations only where it is unsure
-                at = Fraction(round(e.onset * 48), 48)
+                at = e.at if e.at is not None else Fraction(round(e.onset * 48), 48)
                 if at != cursor:
                     out.append(Event(x=e.x - 0.01, kind="gap", voice=e.voice, dur=at - cursor))
                     cursor = at
@@ -601,6 +604,10 @@ def _drawn_ties(rd: Reading, pairs: list) -> set:
 
 
 BEAM_REACH = 0.7                # how far past a beam box's ends a stem may stand (staff spaces)
+
+
+PEDAL_SIGN = 6          # staff spaces: a wider pedal mark is a line
+PEDAL_WIDE = 1.25       # width over height: "Ped." is about 1.6, the star 1.0
 
 
 def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mask=None) -> None:
@@ -732,6 +739,8 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
                     e.octave += shift
                 inside[0].pre.append(("octave", (typ, size), shift < 0))
                 inside[-1].post.append(("octave", ("stop", size), shift < 0))
+        elif c == "pedal" and s.box[2] - s.box[0] <= PEDAL_SIGN * sp:
+            continue                                 # a sign, not a line: below, in reading order
         elif c == "pedal":
             inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
             if inside:
@@ -740,6 +749,17 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
         elif c in ("repeatMark_segno", "repeatMark_coda") and evs:
             e = min(evs, key=lambda e: abs(sym[e.si].cx - s.cx))
             e.pre.append(("segno" if c.endswith("segno") else "coda", None, False))
+    # pedal signs: the detector has one class for both, but "Ped." is wide and the release star is square
+    for s in sorted((s for s in spanners if _cls(rd, s.i) == "pedal"), key=lambda s: (s.staff, s.cx)):
+        sp = L.staves[s.staff].sp
+        evs = [e for e in notes_on.get(s.staff, []) if e.grace == "none"]
+        w, h = s.box[2] - s.box[0], s.box[3] - s.box[1]
+        if not evs or w > PEDAL_SIGN * sp:
+            continue
+        press = w > PEDAL_WIDE * h
+        e = min(evs, key=lambda e: abs(sym[e.si].cx - s.cx))
+        after = not press and s.cx > sym[e.si].cx + 1.5 * sp
+        (e.post if after else e.pre).append(("pedal", "start" if press else "stop", True))
     # OCR'd words over / under a staff (tempo and expression marks): before the nearest note
     for t in texts or ():
         if t.get("role") not in ("dir", "tempo", "expression", "words"):
@@ -832,6 +852,106 @@ PAST_BAR_LOGP = math.log(0.01)
 END_GAP_LOGP = GAP_LOGP            # a voice ending short of the bar: an event missed there (scores a meter only)
 
 
+ONE_COLUMN = 0.4            # heads this close in x are struck together (staff spaces)
+HEAD_ASIDE = 1.6            # a head may stand this far beside its chord (staff spaces): a second, two voices
+PLACE_SURE = 0.9            # an onset read this surely is a landmark for the notes around it
+PINNED = 0.25               # quarters between two landmarks within which a note's own reading hardly matters
+RUN_START = 0.6
+RUN_MIN = 5                 # notes under one beam that may be an unusual group
+RUN_DENSE = 4               # ... at most this many times as many as their value says
+
+
+def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) -> None:
+    """What the page itself says about the onsets of a bar's notes (all staves of a part): heads in one column are struck
+    together, so the surest reading among them is everyone's; an evenly spaced beamed group with too many notes for its
+    time is spread evenly over it (11 in the time of 6, often printed without a number); and a note stands between
+    its neighbours in time as it does in x. The decode then works on what these leave possible."""
+    import numpy as np
+    G = 48
+    notes = sorted((e for e in events if e.kind == "note" and e.grace == "none" and e.dist is not None), key=lambda e: e.x)
+    columns: list[list[Event]] = []
+    for e in notes:
+        e.dist = dict(e.dist)
+        e.dist["joint"] = np.outer(np.asarray(e.dist["beat"], float), np.asarray(e.dist["frac"], float)).reshape(-1)
+        if columns and e.x - columns[-1][0].x <= ONE_COLUMN * sp:
+            columns[-1].append(e)
+        else:
+            columns.append([e])
+    for col in columns:
+        best = max((e.dist["joint"] for e in col), key=lambda j: j.max())
+        for e in col:
+            e.dist["joint"] = best
+    when = lambda e: e.at if e.at is not None else Fraction(int(e.dist["joint"].argmax()), G)
+    sure = lambda e: 1.0 if e.at is not None else float(e.dist["joint"].max())
+
+    def between(x: float, last: int, among: list[Event]) -> tuple[int, int, dict]:
+        """The first and last onset possible at x by the landmarks around it, and how sure those two are."""
+        lo, hi, held = 0, last, {}
+        for m in among:
+            gap, t = (m.x - x) / sp, float(when(m)) * G
+            if gap < -ONE_COLUMN:
+                at = math.ceil(t) if gap > -HEAD_ASIDE else math.floor(t) + 1
+                if at >= lo:
+                    lo, held["left"] = at, sure(m)
+            elif gap > ONE_COLUMN:
+                at = math.floor(t) if gap < HEAD_ASIDE else math.ceil(t) - 1
+                if at <= hi:
+                    hi, held["right"] = at, sure(m)
+        return lo, hi, held
+
+    done: set = set()
+    for b in sorted(beams, key=lambda b: b.box[0] - b.box[2]):
+        under = [e for e in notes if id(e) not in done and not e.chord and e.typ in BEAM_LEVEL
+                 and b.box[0] - 1.2 * sp <= e.x <= b.box[2] + 1.2 * sp and abs(e.seen[1] - b.cy) <= 8 * sp]
+        if len(under) < RUN_MIN:
+            continue
+        voice = Counter(e.voice for e in under).most_common(1)[0][0]
+        run = [e for e in under if e.voice == voice]
+        done.update(id(e) for e in run)
+        n, length = len(run), TYPE_QUARTERS[run[0].typ]
+        if n < RUN_MIN or any(e.typ != run[0].typ or e.dots for e in run) or sure(run[0]) < RUN_START \
+                or sum(map(sure, run)) / n >= PLACE_SURE:
+            continue
+        after = next((e for e in notes if e.voice == voice and e.x > run[-1].x and abs(e.seen[1] - run[-1].seen[1]) < 8 * sp), None)
+        others = [e for e in notes if sure(e) >= PLACE_SURE and all(e is not o for o in run)]
+        joint = run[0].dist["joint"]
+        lo, hi, _ = between(run[0].x, len(joint) - 1, others)
+        if lo > hi or joint[lo:hi + 1].sum() < 1e-3:
+            continue
+        start, end = Fraction(lo + int(joint[lo:hi + 1].argmax()), G), bar_len
+        if after is not None:
+            if sure(after) < RUN_START:
+                continue
+            end = when(after)
+        span = end - start
+        inside = span / length
+        if span <= 0 or inside.denominator != 1 or not span < n * length <= RUN_DENSE * span or n * length * 2 == span * 3:
+            continue
+        for k, e in enumerate(run):
+            e.at, e.tup = start + span * k / n, f"{n}/{inside.numerator}"
+
+    marks = [e for e in notes if sure(e) >= PLACE_SURE]
+    said: dict = {}                     # what is left when the rest is ruled out is no surer than it was before
+    for col in columns:
+        if any(e.at is not None for e in col) or sure(col[0]) >= PLACE_SURE:
+            continue
+        lo, hi, held = between(col[0].x, len(col[0].dist["joint"]) - 1, marks)
+        joint = col[0].dist["joint"]
+        if lo > hi or joint[lo:hi + 1].sum() < 1e-3:
+            continue
+        kept = np.zeros_like(joint)
+        kept[lo:hi + 1] = joint[lo:hi + 1]
+        for e in col:
+            e.dist["joint"] = kept / kept.sum()
+            pinned = len(held) == 2 and hi - lo <= PINNED * G
+            said[id(e)] = min(held.values()) if pinned else float(kept.max())
+    for e in notes:
+        e.onset, e.onset_p = float(when(e)), sure(e)
+        e.seen = (*e.seen[:2], e.onset, said.get(id(e), e.onset_p))
+        if e.at is not None:
+            e.dist = None
+
+
 def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None = None) -> float | None:
     """The onsets and tuplet ratios of one voice's events in a bar, decoded jointly from the model's own
     distributions: the most probable sequence in which every event starts where the one before it ends (or later,
@@ -852,6 +972,10 @@ def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None =
     L48 = int(bar_len * G) if bar_len else K
 
     def emit(e):
+        if "joint" in e.dist:
+            out = np.log(np.clip(e.dist["joint"], 1e-9, 1))[:K].copy()
+            out[L48:] += PAST_BAR_LOGP
+            return out
         pb = np.log(np.clip(np.asarray(e.dist["beat"], float), 1e-6, 1))
         pf = np.log(np.clip(np.asarray(e.dist["frac"], float), 1e-6, 1))
         out = (pb[:, None] + pf[None, :]).reshape(-1)[:K]
@@ -1297,6 +1421,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
             for s_i, c in columns:
                 sy = L.systems[s_i]
                 m = {"staves": [], "time": None, "key": None}
+                read, helds = [], {}
                 for k_i, pos in enumerate(pl.staves):
                     staff = place[s_i].get(pos)
                     if staff is None:                  # a staff this system hides
@@ -1325,13 +1450,23 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                         ev = [Event(**{**e.__dict__, "tie": False, "tie_stop": False, "marks": [], "beams": [],
                                        "slurs": [], "pre": [], "post": [], "copied": True})
                               for e in prev_events[k_i]]
-                    vs = _voices(ev, L.staves[staff].sp, single_staff_part=len(pl.staves) == 1,
-                                 bar_len=_time_len(state[k_i]["time"]), score=fit)
-                    prev_events[k_i] = ev or prev_events[k_i]
-                    m["staves"].append({"staff": staff, "bar": j, "voices": vs, "dirs": dirs, "marks": marks,
-                                        "state": dict(state[k_i])})
+                    read.append((k_i, staff, j, ev, dirs, marks))
+                    m["staves"].append(None)               # filled in below, once every staff of the bar is read
+                    helds[k_i] = dict(state[k_i])
                     if marks["end_clef"]:                      # a clef inside the bar holds for the bars after it
                         state[k_i]["clef"] = marks["end_clef"]
+                if read:
+                    k0, staff0, j0 = read[0][:3]
+                    beams = [b for _, staff, j, *_ in read for b in L.syms
+                             if b.staff == staff and b.bar == j and _real(rd, b.i) and _cls(rd, b.i) == "beam"]
+                    _by_place([e for x in read for e in x[3] if not e.copied], beams, L.staves[staff0].sp,
+                              _time_len(helds[k0]["time"]))
+                for k_i, staff, j, ev, dirs, marks in read:
+                    vs = _voices(ev, L.staves[staff].sp, single_staff_part=len(pl.staves) == 1,
+                                 bar_len=_time_len(helds[k_i]["time"]), score=fit)
+                    prev_events[k_i] = ev or prev_events[k_i]
+                    m["staves"][k_i] = {"staff": staff, "bar": j, "voices": vs, "dirs": dirs, "marks": marks,
+                                        "state": helds[k_i]}
                     for evs in vs.values():
                         all_durs.update(e.dur for e in evs)
                 measures.append(m)
@@ -1627,6 +1762,8 @@ def _note(meas, e: Event, dur: int, voice: int, staff_no, whole_rest: bool = Fal
     """``whole_rest``: a whole-bar rest's type is written (whole, as it is drawn in any meter) -- where the meter is
     written as not printed, so a reader that skips such a meter does not type the rest from its own default."""
     ne = _sub(meas, "note")
+    if e.seen:
+        ne.append(ET.Comment(" imgpos: %d, %d onset: %.3f sure: %.3f " % e.seen))
     if e.grace != "none":
         _sub(ne, "grace", **({"slash": "yes"} if e.grace == "unacc" else {}))
     if e.chord:
