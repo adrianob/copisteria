@@ -75,6 +75,12 @@ def test_an_accidental_the_key_has_anyway_says_nothing_about_the_notes_before_it
     assert _line_of_fs(1, [0, "key"], glyph_at=1, glyph="accid_sharp") == [0, 1]
 
 
+def test_a_note_says_where_it_is_and_how_likely_it_is_tied():
+    L = front.build(staff_row(100, [0, 300]) + [det("note_quarter", (50, 95, 60, 105), staff_position=4)], 400, 300)
+    tok = {s.i: _bar(L) if s.fam == "measure" else {**_note(4), "tie": 0.02, "onset": 0.0, "onset_p": 0.9} for s in L.syms}
+    assert "<!-- imgpos: 55, 100 onset: 0.000 sure: 0.900 tie: 0.020 -->" in write.write(Reading(layout=L, tok=tok))
+
+
 def test_a_flat_pairs_with_the_head_at_its_bowl():
     # a flat's box centre sits about half a staff space above its head: the head (B4, y 120) gets it, not the C5
     # above it a little further right

@@ -30,6 +30,14 @@ def test_heads_in_one_column_start_together():
     assert high.onset == low.onset == 2.0
 
 
+def test_what_is_known_of_a_tie_stays_with_its_note():
+    evs = [_sure(100, 0.0), _unsure(200, 1.0)]
+    for e in evs:
+        e.seen = (*e.seen, 0.25)
+    write._by_place(evs, [], 10.0, F(4))
+    assert [e.seen[4:] for e in evs] == [(0.25,)] * 2
+
+
 def test_a_note_starts_between_its_neighbours():
     # read on the first beat, though it stands to the right of the second
     evs = [_sure(100, 0.0), _sure(200, 1.0), _unsure(300, 0.0), _sure(400, 3.0)]

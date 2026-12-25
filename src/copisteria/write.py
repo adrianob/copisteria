@@ -93,7 +93,7 @@ class Event:
     onset_p: float = 0.0
     dist: dict | None = None                        # the model's onset / tuplet distributions (joint decoding)
     at: Fraction | None = None                      # its exact start in the bar, where the page settles it (_by_place)
-    seen: tuple | None = None                       # where the head is on the page, and the model's own onset and confidence
+    seen: tuple | None = None                       # where the head is on the page, the model's own onset and confidence, and its tie
 
 
 def _real(rd: Reading, si: int) -> bool:
@@ -372,7 +372,7 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
                       octave=octv, alter=alt, tie=r.get("tie", 0) > 0.5, unpitched=cur == "perc",
                       si=s.i, stem=s.attrs.get("stem_dir") if s.attrs.get("stem_dir") in ("up", "down") else "",
                       onset=r.get("onset"), onset_p=r.get("onset_p", 0.0), dist=_dists(r),
-                      seen=(s.cx, s.cy, r.get("onset") or 0.0, r.get("onset_p", 0.0)))
+                      seen=(s.cx, s.cy, r.get("onset") or 0.0, r.get("onset_p", 0.0), r.get("tie", 0.0)))
             events.append(e)
         elif f == "rest":
             events.append(Event(x=s.cx, kind="rest", typ=_type_of(c), dots=r["dots"]["v"], voice=r["voice"]["v"],
@@ -955,7 +955,7 @@ def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) ->
             said[id(e)] = min(held.values()) if pinned else float(kept.max())
     for e in notes:
         e.onset, e.onset_p = float(when(e)), sure(e)
-        e.seen = (*e.seen[:2], e.onset, said.get(id(e), e.onset_p))
+        e.seen = (*e.seen[:2], e.onset, said.get(id(e), e.onset_p), *e.seen[4:])
         if e.at is not None:
             e.dist = None
 
@@ -1771,7 +1771,7 @@ def _note(meas, e: Event, dur: int, voice: int, staff_no, whole_rest: bool = Fal
     written as not printed, so a reader that skips such a meter does not type the rest from its own default."""
     ne = _sub(meas, "note")
     if e.seen:
-        ne.append(ET.Comment(" imgpos: %d, %d onset: %.3f sure: %.3f " % e.seen))
+        ne.append(ET.Comment(" imgpos: %d, %d onset: %.3f sure: %.3f tie: %.3f " % e.seen))
     if e.grace != "none":
         _sub(ne, "grace", **({"slash": "yes"} if e.grace == "unacc" else {}))
     if e.chord:
