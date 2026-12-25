@@ -97,6 +97,10 @@ def test_a_fingering_taken_for_a_double_sharp_changes_nothing():
     assert _notes(_one_f("accid_sharp", 0.7, alter=1))[1][0].findtext("pitch/alter") == "1"
 
 
+def test_there_is_no_double_sharp_without_a_sign():
+    assert _line_of_fs(0, [2, 0, 1], glyph_at=2, glyph="accid_sharp") == [0, 0, 1]
+
+
 def test_a_flat_pairs_with_the_head_at_its_bowl():
     # a flat's box centre sits about half a staff space above its head: the head (B4, y 120) gets it, not the C5
     # above it a little further right
