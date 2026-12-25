@@ -406,7 +406,7 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             marks["endings"].append((c[len("ending_"):], s.box))
         elif f == "clef" and s.cx > first_x:
             dirs.append((s.cx, "clef", _clef_of_cls(c), None))
-    _decode_alters(rd, syms, events, sp)
+    _decode_alters(rd, syms, events, sp, key)
     # marks on notes: the nearest note in x (within 1.5 staff spaces)
     for x, kind, c, y in [d for d in dirs if d[1] == "mark"]:
         cands = [e for e in events if e.kind == "note" and abs(e.x - x) < 1.5 * sp]
@@ -423,11 +423,12 @@ ALTER_KEEP_P = 0.97              # a model this sure of another alteration keeps
 ACC_ANCHOR = {"flat": 0.46, "dflat": 0.46, "natflat": 0.46}
 
 
-def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float) -> None:
+def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float, key: int) -> None:
     """The bar's sounding alterations as notation defines them: a printed accidental sets its head's alteration
     and holds for the later heads on the same line (step and octave) to the bar's end; a head with neither takes
     the model's reading (the key's, or what the model saw that the glyphs do not show), and a model that is sure
-    (ALTER_KEEP_P) of another alteration than the rule's keeps its own. Each glyph goes to one head, the nearest
+    (ALTER_KEEP_P) of another alteration than the rule's keeps its own. A line's first glyph, where it departs from
+    the key, also says that the heads before it did not: it would not be needed. Each glyph goes to one head, the nearest
     at its anchor's height to its right (one-to-one, the closest pairs first); it is printed where it says what
     the alteration is."""
     L = rd.layout
@@ -454,7 +455,12 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float) -> N
         used.add(gi)
         glyph[ei] = (alt, kind)
     held: dict[tuple, int] = {}
-    for e in sorted(heads, key=lambda e: L.syms[e.si].cx):
+    heads.sort(key=lambda e: L.syms[e.si].cx)
+    first: dict[tuple, int] = {}
+    for e in heads:
+        if e.si in glyph:
+            first.setdefault((e.step, e.octave), glyph[e.si][0])
+    for e in heads:
         line = (e.step, e.octave)
         kind = None
         if e.si in glyph:
@@ -463,6 +469,8 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float) -> N
         elif line in held:
             rule = held[line]
         else:
+            if line in first and e.alter == first[line]:
+                e.alter = key_alter(e.step, key)
             continue
         if rule != e.alter and rd.tok[e.si]["alter"].get("p", 0.0) < ALTER_KEEP_P:
             e.alter = rule

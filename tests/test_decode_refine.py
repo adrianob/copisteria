@@ -46,6 +46,35 @@ def test_accidental_carries_along_its_line_unless_the_model_is_sure():
     assert notes[0].findtext("accidental") == "sharp" and notes[1].find("accidental") is None
 
 
+def _line_of_fs(key, alters, glyph_at, glyph="accid_natural"):
+    """F5s from left to right, all read surely, one with an accidental: their sounding alterations"""
+    xs = [50 + 70 * k for k in range(len(alters))]
+    dets = staff_row(100, [0, 400]) + [det("note_quarter", (x, 95, x + 10, 105), staff_position=4) for x in xs]
+    dets.append(det(glyph, (xs[glyph_at] - 15, 85, xs[glyph_at] - 5, 115)))
+    L = front.build(dets, 500, 300)
+    tok = {}
+    for s in L.syms:
+        if s.fam == "measure":
+            tok[s.i] = {**_bar(L), "key": {"v": key}}
+        elif s.fam == "accid":
+            tok[s.i] = {"real": {"p": 1.0, "det": 1.0, "ev": 0}, "cls": {"v": glyph}}
+        else:
+            tok[s.i] = _note(4, alter=alters[round((s.box[0] - 50) / 70)], p=0.995)
+    _, notes = _notes(write.write(Reading(layout=L, tok=tok)))
+    return [int(n.findtext("pitch/alter") or 0) for n in notes]
+
+
+def test_a_printed_accidental_says_the_notes_before_it_were_different():
+    # in G major: were the first two natural already, the natural before the third would say nothing
+    assert _line_of_fs(1, [0, 0, 0], glyph_at=2) == [1, 1, 0]
+    assert _line_of_fs(0, [1, 1, 1], glyph_at=1, glyph="accid_sharp") == [0, 1, 1]
+
+
+def test_an_accidental_the_key_has_anyway_says_nothing_about_the_notes_before_it():
+    # a sharp in G major takes back an alteration, or only reminds: the first F keeps what was read
+    assert _line_of_fs(1, [0, "key"], glyph_at=1, glyph="accid_sharp") == [0, 1]
+
+
 def test_a_flat_pairs_with_the_head_at_its_bowl():
     # a flat's box centre sits about half a staff space above its head: the head (B4, y 120) gets it, not the C5
     # above it a little further right
