@@ -81,6 +81,22 @@ def test_a_note_says_where_it_is_and_how_likely_it_is_tied():
     assert "<!-- imgpos: 55, 100 onset: 0.000 sure: 0.900 tie: 0.020 -->" in write.write(Reading(layout=L, tok=tok))
 
 
+def _one_f(glyph, sure, alter="key"):
+    dets = staff_row(100, [0, 300]) + [det("note_quarter", (50, 95, 60, 105), staff_position=4), det(glyph, (35, 95, 45, 105))]
+    L = front.build(dets, 400, 300)
+    tok = {s.i: _bar(L) if s.fam == "measure" else {"real": {"p": 1.0, "det": sure, "ev": 0}, "cls": {"v": glyph}} if s.fam == "accid"
+           else _note(4, alter=alter, p=0.995) for s in L.syms}
+    return write.write(Reading(layout=L, tok=tok))
+
+
+def test_a_fingering_taken_for_a_double_sharp_changes_nothing():
+    # digits beside a head look like one to the detector, but not surely
+    assert _notes(_one_f("accid_dsharp", 0.7))[1][0].findtext("pitch/alter") is None
+    assert not int(_notes(_one_f("accid_dsharp", 0.7, alter=2))[1][0].findtext("pitch/alter") or 0)     # the model believed it too
+    assert _notes(_one_f("accid_dsharp", 0.95, alter=2))[1][0].findtext("pitch/alter") == "2"
+    assert _notes(_one_f("accid_sharp", 0.7, alter=1))[1][0].findtext("pitch/alter") == "1"
+
+
 def test_a_flat_pairs_with_the_head_at_its_bowl():
     # a flat's box centre sits about half a staff space above its head: the head (B4, y 120) gets it, not the C5
     # above it a little further right

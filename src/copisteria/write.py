@@ -417,6 +417,7 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
     return events, dirs, marks
 
 
+DSHARP_SURE = 0.75               # a fingering beside a head is easily detected as a double sharp, but less surely than this
 ALTER_KEEP_P = 0.97              # a model this sure of another alteration keeps it against the notation's rule
 # where an accidental glyph's box sits against the head it belongs to (staff spaces, + is down): a flat's bowl, at
 # the head's height, is the low part of a glyph that reaches up; sharps and naturals are centred on it
@@ -448,11 +449,16 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float, key:
                 pairs.append((3 * dy / sp + max(0.0, gap) / sp, s.i, e.si, ACCID_ALTER[kind], kind))
     pairs.sort()
     glyph: dict[int, tuple[int, str]] = {}
+    events_of = {e.si: e for e in heads}
+    fingered: set[tuple] = set()                    # lines where a fingering looked like a double sharp
     used = set()
     for _, gi, ei, alt, kind in pairs:
         if gi in used or ei in glyph:
             continue
         used.add(gi)
+        if kind == "dsharp" and rd.tok[gi]["real"].get("det", 1.0) < DSHARP_SURE:
+            fingered.add((events_of[ei].step, events_of[ei].octave))
+            continue
         glyph[ei] = (alt, kind)
     held: dict[tuple, int] = {}
     heads.sort(key=lambda e: L.syms[e.si].cx)
@@ -463,6 +469,8 @@ def _decode_alters(rd: Reading, syms: list, events: list[Event], sp: float, key:
     for e in heads:
         line = (e.step, e.octave)
         kind = None
+        if line in fingered and e.alter == 2 and e.si not in glyph and line not in held:
+            e.alter = key_alter(e.step, key)
         if e.si in glyph:
             rule, kind = glyph[e.si]
             held[line] = rule
