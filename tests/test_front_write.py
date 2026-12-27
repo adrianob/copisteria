@@ -240,6 +240,17 @@ def test_rhythm_decoding_keeps_plain_eighths():
     assert [e.tup for e in evs[:-1]] == ["none"] * 3
 
 
+def test_rhythm_decoding_survives_notes_shorter_than_its_grid():
+    E = write.Event
+    for tup in ("none", "3/2", "other"):                             # a dotted 128th falls between the grid's steps
+        evs = [E(x=0, kind="note", typ="128th", dots=1, tup=tup, dist=_dist(0)),
+               E(x=10, kind="note", typ="eighth", dist=_dist(1 / 24)),
+               E(x=20, kind="note", typ="eighth", dist=_dist(13 / 24))]
+        write._decode_rhythm(evs)
+        assert evs[0].tup == tup
+        assert [round(e.onset * 24) for e in evs] == [0, 1, 13]
+
+
 def _tokens(L, clef=lambda s: "G2"):
     tok = {}
     for s in L.syms:

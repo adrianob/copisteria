@@ -1016,7 +1016,8 @@ def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None =
         over, short = end_logp(evs[0], evs[0].tup)
         return float(np.max(emit(evs[0]) + over + short))
     idx = np.arange(K)
-    choices = [[t for t in dict.fromkeys(TUP_CHOICES + [e.tup]) if t not in ("other",) and dur48(e, t)]
+    # what fits the grid; a note too short for it (a dotted 128th) keeps its reading, and lasts the nearest step
+    choices = [[t for t in dict.fromkeys(TUP_CHOICES + [e.tup]) if t not in ("other",) and dur48(e, t)] or [e.tup]
                for e in evs]
     score = emit(evs[0]).copy()
     back = []
@@ -1029,8 +1030,8 @@ def _decode_rhythm(order: list, strict: bool = False, bar_len: Fraction | None =
         suf = np.maximum.accumulate(score[::-1])[::-1]            # best score at or after each state
         suf_arg = np.minimum.accumulate(np.where(score >= suf, idx, K)[::-1])[::-1]   # (the earliest such)
         for c, t in enumerate(choices[i - 1]):
-            d = dur48(prev, t)
-            if d is None or d <= 0 or d >= K:
+            d = dur48(prev, t) or max(1, round(_duration(prev.typ, prev.dots, t) * G))
+            if d >= K:
                 continue
             tl = tup_logp(prev, t)
             # exact: j = k + d
