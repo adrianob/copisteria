@@ -394,3 +394,52 @@ def test_a_pale_opening_line_joins_two_staves_and_a_white_gap_does_not():
     pale = front.build(dets, 620, 360, image=Image.fromarray(page))
     assert [len(sy.staves) for sy in white.systems] == [1, 1]
     assert [len(sy.staves) for sy in pale.systems] == [2]
+
+
+def _hairpins(monkeypatch, *drawn):
+    """Two bars of a piano: eighths below, a whole note above. Where its hairpins begin and end, in quarters of the page."""
+    from copisteria import links
+    monkeypatch.setattr(links, "load", lambda: None)
+    dets = staff_row(100, [0, 400, 800]) + staff_row(200, [0, 400, 800]) + [det("grpSym_brace", (0, 100, 8, 240))] + \
+        [det("note_whole", (x, 115, x + 12, 125), staff_position=0) for x in (44, 444)] + \
+        [det("note_eighth", (x + 45 * k, 215, x + 45 * k + 12, 225), staff_position=0) for x in (44, 444) for k in range(8)] + \
+        [det(f"hairpin_{way}", (a, y, b, y + 10)) for way, a, b, y in drawn]
+    L = front.build(dets, 900, 400)
+    tok = _tokens(L)
+    for s in L.syms:
+        if s.fam in ("note", "hairpin"):
+            tok[s.i]["cls"] = {"v": dets[s.det]["cls"]}
+    root = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2])
+    divisions = int(root.findtext(".//divisions"))
+    out = []
+    for bar, m in enumerate(root.iter("measure")):
+        now = Fraction(0)
+        for e in m:
+            length = Fraction(e.findtext("duration", "0")) / divisions
+            if e.tag == "direction" and (w := e.find("direction-type/wedge")) is not None:
+                at = 4 * bar + now + Fraction(e.findtext("offset", "0")) / divisions
+                out.append((w.get("type"), w.get("number"), at, e.findtext("staff")))
+            elif e.find("chord") is None:
+                now += -length if e.tag == "backup" else length
+    return out
+
+
+def test_a_hairpin_over_a_bar_line_ends_in_the_bar_where_it_is_drawn_to_end(monkeypatch):
+    (up, n, start, staff), (stop, m, end, _) = _hairpins(monkeypatch, ("cres", 50, 760, 250))
+    assert (up, start, staff, stop, end) == ("crescendo", 0, "2", "stop", 7.5) and n == m
+
+
+def test_a_hairpin_under_a_long_note_is_timed_by_the_other_hand(monkeypatch):
+    marks = _hairpins(monkeypatch, ("dim", 130, 300, 150))
+    assert [(kind, at, staff) for kind, _, at, staff in marks] == [("diminuendo", 1, "1"), ("stop", 3, "1")]
+
+
+def test_a_hairpin_that_begins_just_after_a_head_begins_with_it(monkeypatch):
+    assert _hairpins(monkeypatch, ("dim", 107, 300, 250))[0][2] == 0.5
+
+
+def test_hairpins_of_both_hands_at_once_keep_their_own_ends(monkeypatch):
+    marks = _hairpins(monkeypatch, ("dim", 230, 700, 150), ("cres", 50, 340, 250))
+    ends = {n: at for kind, n, at, _ in marks if kind == "stop"}
+    starts = {n: (kind, at) for kind, n, at, _ in marks if kind != "stop"}
+    assert sorted((*starts[n], ends[n]) for n in starts) == [("crescendo", 0, 3.5), ("diminuendo", 2, 7)]

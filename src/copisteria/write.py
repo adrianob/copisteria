@@ -337,6 +337,50 @@ def _texts_near(texts, box, sp):
     return None
 
 
+def _bar_at(L, staff: int, x: float) -> int:
+    """The staff's bar at x, or the nearest one."""
+    boxes = [L.bar_box(staff, j) for j in range(len(L.staves[staff].bars))]
+    return min(range(len(boxes)), key=lambda j: max(boxes[j][0] - x, x - boxes[j][2], 0))
+
+
+def _hairpin_ends(rd: Reading, staff: int) -> list[tuple[float, tuple[str, int], bool]]:
+    """Both ends of each hairpin of the staff, which may be in different bars: (x, (wedge type, number), below).
+    The numbers tell apart hairpins that are open at the same time, also those of the part's other staves."""
+    L = rd.layout
+    st = L.staves[staff]
+    drawn = sorted((s for s in L.syms if s.staff == staff and _real(rd, s.i)
+                    and _cls(rd, s.i) in ("hairpin_cres", "hairpin_dim")), key=lambda s: s.box[0])
+    ends = []
+    for k, s in enumerate(drawn):
+        number = 2 * (st.pos % 8) + k % 2 + 1
+        way = "crescendo" if _cls(rd, s.i) == "hairpin_cres" else "diminuendo"
+        ends += [(s.box[0], (way, number), s.cy > st.mid), (s.box[2], ("stop", number), s.cy > st.mid)]
+    return ends
+
+
+def _write_hairpins(meas, L, staves: list, bar_end: Fraction, units) -> None:
+    """The bar's hairpin ends, at the notes of any staff: under a long note, the other hand tells the time."""
+    heads = []
+    for st in filter(None, staves):
+        for evs in st["voices"].values():
+            now = Fraction(0)
+            for e in evs:
+                if e.kind in ("note", "rest") and not e.chord:
+                    heads.append((e.x, now))
+                if not e.chord:
+                    now += e.dur
+    heads.sort()
+    for k, st in enumerate(staves):
+        if st is None:
+            continue
+        sp = L.staves[st["staff"]].sp
+        for x, kind, (way, number), below in sorted(d for d in st["dirs"] if d[1] == "wedge"):
+            # one that begins just after a head begins with it
+            left = x if way == "stop" else x - sp
+            at = next((t for hx, t in heads if left <= hx + 0.5 * sp), bar_end)
+            _direction(meas, (x, kind, (way, number), below), k + 1 if len(staves) > 1 else None, units(at))
+
+
 def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tuple[list[Event], list, dict]:
     """The bar's events, plus its directions [(x, kind, payload)] and bar-line marks."""
     L = rd.layout
@@ -388,9 +432,6 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             marks["repeat_bar"] = True
         elif f == "dynam" and c[len("dynam_"):] in DYN:
             dirs.append((s.cx, "dyn", c[len("dynam_"):], s.cy > st.mid))
-        elif f == "hairpin" and c in ("hairpin_cres", "hairpin_dim"):
-            dirs.append((s.box[0], "wedge", "crescendo" if c == "hairpin_cres" else "diminuendo", s.cy > st.mid))
-            dirs.append((s.box[2], "wedge", "stop", s.cy > st.mid))
         elif c in ARTIC or c in TECH or c in ORNAMENT or c == "fermata":
             dirs.append((s.cx, "mark", c, s.cy))
         elif c in AFTER_MARK:                       # breath mark / caesura: after the note on its left
@@ -406,6 +447,7 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             marks["endings"].append((c[len("ending_"):], s.box))
         elif f == "clef" and s.cx > first_x:
             dirs.append((s.cx, "clef", _clef_of_cls(c), None))
+    dirs += [(x, "wedge", payload, below) for x, payload, below in _hairpin_ends(rd, staff) if _bar_at(L, staff, x) == bar]
     _decode_alters(rd, syms, events, sp, key)
     # marks on notes: the nearest note in x (within 1.5 staff spaces)
     for x, kind, c, y in [d for d in dirs if d[1] == "mark"]:
@@ -1626,6 +1668,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
             keep_short = opening or first["marks"]["right"] in SHORT_RIGHT
             pos_q = Fraction(0)
             max_end = Fraction(0)
+            _write_hairpins(meas, L, staves, bar_end, units)
             for k_i, st in enumerate(staves):
                 if st is None:
                     continue
@@ -1646,7 +1689,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                         _sub(_sub(meas, "backup"), "duration", units(pos_q))
                         pos_q = Fraction(0)
                     voice_no = v + 4 * (staff_no - 1)
-                    dirs = sorted(st["dirs"]) if v_i == 0 else []
+                    dirs = sorted(d for d in st["dirs"] if d[1] != "wedge") if v_i == 0 else []
                     # a chord member's directions go with its chord's root: written between the root and a
                     # <chord/> note they would break the chord (the member read as the next note, time shifted)
                     # (pre-directions before the root, post-directions after the chord's last note)
@@ -1735,7 +1778,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
         '"http://www.musicxml.org/dtds/partwise.dtd">\n' + ET.tostring(root, encoding="unicode")
 
 
-def _direction(meas, d, staff_no):
+def _direction(meas, d, staff_no, offset: int = 0):
     x, kind, payload, below = d
     if kind == "clef":
         attrs = _sub(meas, "attributes")
@@ -1752,7 +1795,7 @@ def _direction(meas, d, staff_no):
     if kind == "dyn":
         _sub(_sub(dt, "dynamics"), payload)
     elif kind == "wedge":
-        _sub(dt, "wedge", type=payload)
+        _sub(dt, "wedge", type=payload[0], number=payload[1])
     elif kind == "octave":
         typ, size = payload
         _sub(dt, "octave-shift", type=typ, size=size)
@@ -1767,6 +1810,8 @@ def _direction(meas, d, staff_no):
         _sub(_sub(de, "direction-type"), "dashes", type="start", number=1)
     elif kind == "dashes_stop":
         _sub(dt, "dashes", type="stop", number=1)
+    if offset:
+        _sub(de, "offset", offset)
     if staff_no:
         _sub(de, "staff", staff_no)
 
