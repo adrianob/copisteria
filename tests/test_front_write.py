@@ -195,8 +195,9 @@ def test_a_clef_after_a_whole_bar_rest_is_for_the_next_bar():
 
 
 def test_a_line_without_a_key_signature_has_none():
-    note = ("note_quarter", 100, 120, 0)
-    assert _line([("clef_G2", 15, 120, 0), note], key=-3) == ["B4"]
+    note, near = ("note_quarter", 100, 120, 0), ("note_quarter", 40, 120, 0)
+    assert _line([("clef_G2", 15, 120, 0), near], key=-3) == ["B4"]
+    assert _line([("clef_G2", 15, 120, 0), note], key=-3) == ["B-14"]                # room for a signature not seen
     assert _line([("clef_G2", 15, 120, 0), ("keySig_3f", 35, 120, 0), note], key=-3) == ["B-14"]
     assert _line([note], key=-3) == ["B-14"]                                                  # the clef was not seen
 

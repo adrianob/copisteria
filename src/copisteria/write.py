@@ -348,9 +348,12 @@ def _key_shown(rd: Reading, staff: int, bar: int) -> int | None:
     return 0 if kind == "0" else int(kind[:-1]) * (1 if kind[-1] == "s" else -1)
 
 
-def _opens_plain(rd: Reading, staff: int) -> bool:
+KEY_SIGN, KEY_ROOM = 1.0, 2.8      # the room each sign of a key signature takes, and that around it, staff spaces
+
+
+def _opens_plain(rd: Reading, staff: int, key: int) -> bool:
     """A staff's line begins with its clef and no key signature: every line prints the key it is in, so this one is
-    in none."""
+    in none. Where there is room for the signature of the key carried here, it may only have been overlooked."""
     L = rd.layout
     st = L.staves[staff]
     first = [s for s in L.syms if s.staff == staff and s.bar == 0 and s.fam != "measure"]
@@ -359,6 +362,8 @@ def _opens_plain(rd: Reading, staff: int) -> bool:
     if not clefs or not music:
         return False
     clef = min(clefs, key=lambda s: s.cx)
+    if min(music) - clef.box[2] > (abs(key) * KEY_SIGN + KEY_ROOM) * st.sp:
+        return False
     # any trace of a sign right after the clef leaves it open; an accidental of the first note is nearer to that
     return not any(s.fam == "keySig" or s.fam == "accid" and s.box[2] < min(music) - 2 * st.sp
                    for s in first if clef.cx < s.cx < min(music))
@@ -369,7 +374,7 @@ def _shared_keys(rd: Reading, staves: list[tuple[int, int, int, int]], opens: bo
     of each -> its keys. A staff that shows a change speaks for one that shows none, and a line that begins without
     a key signature on any of them has none."""
     keys = [k for *_, k in staves]
-    if opens and any(keys) and all(_opens_plain(rd, staff) for staff, *_ in staves):
+    if opens and any(keys) and all(_opens_plain(rd, staff, was) for staff, _, was, _ in staves):
         return [0] * len(keys)
     shown = {k for staff, bar, was, k in staves if k != was and
              any(s.fam == "keySig" and _real(rd, s.i) for s in rd.layout.syms
@@ -784,7 +789,32 @@ PEDAL_SIGN = 6          # staff spaces: a wider pedal mark is a line
 PEDAL_WIDE = 1.25       # width over height: "Ped." is about 1.6, the star 1.0
 
 
-def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mask=None) -> None:
+def _octave_lines(rd: Reading, spanners: list, page) -> list[tuple[int, float, float, str]]:
+    """The octave lines: (staff, from x, to x, class). Those the detector saw, and those found in the picture
+    (octave_lines), which also shows where one that both saw begins and ends."""
+    L = rd.layout
+    lines = []
+    for s in spanners:
+        c = _cls(rd, s.i)
+        if c in OCTAVE or c == "octave_8":
+            c = c if c in OCTAVE else "octave_8a" if s.cy < L.staves[s.staff].mid else "octave_8b"
+            lines.append((s.staff, s.box[0], s.box[2], c))
+    if page is None or not L.staves:
+        return lines
+    import numpy as np
+
+    from . import octave_lines
+    gray = np.asarray(page.convert("L") if hasattr(page, "convert") else page)
+    sp = sorted(st.sp for st in L.staves)[len(L.staves) // 2]
+    for staff, line, under in octave_lines.on_staves(octave_lines.find(gray, sp), L.staves):
+        same = [o for o in lines if o[0] == staff and o[1] < line.x1 and line.x0 < o[2]
+                and (OCTAVE[o[3]][0] < 0) == under]
+        lines = [o for o in lines if o not in same]
+        lines.append((staff, line.x0, line.x1, same[0][3] if same else "octave_8b" if under else "octave_8a"))
+    return lines
+
+
+def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mask=None, page=None) -> None:
     """Page-wide marks attached to the notes they belong to, by position: beams (the notes under a beam box,
     levels from their types), slurs (the notes nearest a curve's two ends, unless the model read that curve's
     notes as tied; a curve running off the end of its system continues to the next one), arpeggios, octave
@@ -905,14 +935,6 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
                 ls = sym[e.si]
                 if s.box[2] - 0.5 * sp <= ls.cx <= s.box[2] + 3 * sp and s.box[1] - sp <= ls.cy <= s.box[3] + sp:
                     e.arpeggiate = True
-        elif c in OCTAVE or c == "octave_8":
-            shift, typ, size = OCTAVE.get(c, (1, "down", 8) if s.cy < L.staves[s.staff].mid else (-1, "up", 8))
-            inside = [e for e in evs if s.box[0] - sp <= sym[e.si].cx <= s.box[2] + sp]
-            if inside:
-                for e in inside:
-                    e.octave += shift
-                inside[0].pre.append(("octave", (typ, size), shift < 0))
-                inside[-1].post.append(("octave", ("stop", size), shift < 0))
         elif c == "pedal" and s.box[2] - s.box[0] <= PEDAL_SIGN * sp:
             continue                                 # a sign, not a line: below, in reading order
         elif c == "pedal":
@@ -923,6 +945,15 @@ def _attach(rd: Reading, built: list, plans: list, texts: list, place: list, mas
         elif c in ("repeatMark_segno", "repeatMark_coda") and evs:
             e = min(evs, key=lambda e: abs(sym[e.si].cx - s.cx))
             e.pre.append(("segno" if c.endswith("segno") else "coda", None, False))
+    for staff, x0, x1, c in _octave_lines(rd, spanners, page):
+        shift, typ, size = OCTAVE[c]
+        sp = L.staves[staff].sp
+        inside = [e for e in notes_on.get(staff, []) if x0 - sp <= sym[e.si].cx <= x1 + sp]
+        if inside:
+            for e in inside:
+                e.octave += shift
+            inside[0].pre.append(("octave", (typ, size), shift < 0))
+            inside[-1].post.append(("octave", ("stop", size), shift < 0))
     # pedal signs: the detector has one class for both, but "Ped." is wide and the release star is square
     for s in sorted((s for s in spanners if _cls(rd, s.i) == "pedal"), key=lambda s: (s.staff, s.cx)):
         sp = L.staves[s.staff].sp
@@ -1874,7 +1905,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
 
         from .front import ink_mask
         mask = ink_mask(np.asarray(image.convert("L") if hasattr(image, "convert") else image))
-    _attach(rd, built, plans, texts, place, mask)
+    _attach(rd, built, plans, texts, place, mask, image)
 
     # each bar column is as long as most staves make it; a voice running past that is cut there
     bar_ends = _column_lengths(built)
