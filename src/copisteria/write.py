@@ -1069,16 +1069,16 @@ def _settle(e: Event, at: Fraction, triplet: bool) -> None:
         e.seen = (*e.seen[:2], e.onset, 1.0, *e.seen[4:])
 
 
-def _adds_up(events: list[Event], beams: list, numbers: list, sp: float, bar_len: Fraction, lost: list = ()) -> bool:
+def _adds_up(events: list[Event], beams: list, numbers: list, sp: float, bar_len: Fraction, lost: list = ()) -> str:
     """Arithmetic of the printed values: read from left to right, each column lasts as long as its shortest note, and
     a bar whose columns fill its meter exactly, with every longer note ending where another begins, is read right.
     Beamed groups of three, six, ... equal notes may be triplets; they are when only that makes the bar add up, or
-    a number is printed at them. The onsets and tuplets are then settled (True). A bar that fits in no way, or in
+    a number is printed at them. The onsets and tuplets are then settled, and how is said. A bar that fits in no way, or in
     several that nothing tells apart, is left alone. ``lost``: the marks of tuplets seen without their numbers, which
     say that a pair of notes had a third."""
     timed = sorted((e for e in events if e.kind in ("note", "rest") and e.grace == "none" and not e.copied), key=lambda e: e.x)
     if len(timed) < 3 or any(e.kind == "mrest" for e in events):
-        return False
+        return ""
     columns: list[list[Event]] = []
     for e in timed:
         if columns and e.x - columns[-1][0].x <= SAME_COLUMN * sp:
@@ -1093,9 +1093,9 @@ def _adds_up(events: list[Event], beams: list, numbers: list, sp: float, bar_len
         if len(places) % 3 == 0 and len({(e.typ, e.dots) for e in run}) == 1:
             able.append((run, numbered))
         elif len(places) == 2 and any(places[0][0].x - sp <= m.cx <= places[1][0].x + sp for m in [*numbers, *lost]):
-            return False                            # a triplet of which one note was not found
+            return ""                            # a triplet of which one note was not found
     if len(able) > MANY_GROUPS:
-        return False
+        return ""
 
     def fits(triplets: list[list[Event]]) -> list[Fraction] | None:
         short = {id(e) for run in triplets for e in run}
@@ -1120,13 +1120,13 @@ def _adds_up(events: list[Event], beams: list, numbers: list, sp: float, bar_len
         if found:
             break                                   # the fewest unmarked triplets
     if len(found) != 1:
-        return False
+        return ""
     starts, triplets = found[0]
     short = {id(e) for run in triplets for e in run}
     for at, c in zip(starts, columns):
         for e in c:
             _settle(e, at, id(e) in short)
-    return True
+    return "as triplets" if len(triplets) > len(must) else "as printed"
 
 
 UNEVEN = 1.7                 # the widest step between them, over the usual one
@@ -1569,13 +1569,18 @@ BAR_VOTE_FLOOR = math.log(0.01)    # the most one voice's bar can count against 
                                    # length (a misread) must not outvote the rest of the page
 
 
+PLAIN_MIN = 4                      # bars that add up as printed that settle the page's meter,
+PLAIN_MORE = 3                     # and how many times as many as at any other length
+
+
 def _page_meter(rd: Reading, build) -> str | None:
     """The meter of the page's opening bars, decoded with the bars: for each bar length the model's meter head
     finds likely at the first system's bars (its distribution is the prior; a printed meter it reads near-certain),
     the page is read through the rhythm decode at that length, and the meter whose prior and fit together score
     best is the page's -- a page that prints no meter (a continuation page) gets the one its bars add up to: time
     left over before a bar's end is priced as missed notes, time past it as notes past the bar line. Each voice's
-    bar votes with a floor (BAR_VOTE_FLOOR), so misread bars do not decide the meter."""
+    bar votes with a floor (BAR_VOTE_FLOOR), so misread bars do not decide the meter. Where the printed values of
+    several bars add up to one length (_adds_up) and no meter is printed, that decides alone."""
     import numpy as np
 
     from .vocab import TIMES
@@ -1593,7 +1598,13 @@ def _page_meter(rd: Reading, build) -> str | None:
     for t, ln, pr in sorted(meters, key=lambda m: -m[2]):
         if ln not in lengths and len(lengths) < METER_LENGTHS:
             lengths[ln] = t
-    runs = {ln: build(t)[2] for ln, t in lengths.items()}
+    reads = {ln: build(t)[2:] for ln, t in lengths.items()}
+    runs, plain = {ln: x[0] for ln, x in reads.items()}, {ln: x[1] for ln, x in reads.items()}
+    # the values that are printed say it outright, where enough bars add up to one length and few to any other
+    best, *others = sorted(plain, key=lambda ln: -plain[ln])
+    printed = any(b.fam == "meterSig" and b.staff in L.systems[0].staves and b.bar == 0 and _real(rd, b.i) for b in L.syms)
+    if not printed and plain[best] >= PLAIN_MIN and all(plain[ln] * PLAIN_MORE <= plain[best] for ln in others):
+        return max((m for m in meters if m[1] == best), key=lambda m: m[2])[0]
     # each voice's bar votes: its decode's score at a length against its best length, floored (robust to bars that
     # fit no length); the same bars are decoded under every length, in the same order
     n = min(len(v) for v in runs.values())
@@ -1726,10 +1737,11 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
     def build(opening: str | None):
         """Every part's measures as events (ties are resolved across them next); ``opening``: the meter of the page's
         opening bars, over the bar heads' own reading (None: as read). Returns (measures, durations, the rhythm
-        decode's total log-score)."""
+        decode's log-score of every voice's bar, how many bars add up as printed)."""
         all_durs: set = set()
         built = []
         fit: list = []
+        plain = 0                                        # bars whose printed values add up to the opening meter
         for n, pl in enumerate(plans):
             state = [{"key": 0, "time": "4/4", "clef": "G2"} for _ in pl.staves]
             first = [True] * len(pl.staves)
@@ -1792,13 +1804,18 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                     lost = [b for _, staff, j, *_ in read for b in L.syms
                             if b.staff == staff and b.bar == j and b.cls.startswith("tuplet_")]
                     # both hands together, or each on its own (three notes against two add up in neither's columns)
-                    if not _adds_up(here, beams, numbers, sp, length, lost) and len(read) > 1:
+                    how = {_adds_up(here, beams, numbers, sp, length, lost)}
+                    if how == {""} and len(read) > 1:
+                        how = set()
                         for _, staff, _, ev, *_ in read:
-                            _adds_up(ev, [b for b in beams if b.staff == staff],
-                                     [n for n in numbers if n.staff == staff], sp, length, lost)
+                            if not ev:
+                                continue
+                            how |= {_adds_up(ev, [b for b in beams if b.staff == staff],
+                                     [n for n in numbers if n.staff == staff], sp, length, lost)}
                             _beams_fill(ev, [b for b in beams if b.staff == staff],
                                         [n for n in numbers if n.staff == staff], sp, length)
                         _beams_fill(here, beams, numbers, sp, length)
+                    plain += how == {"as printed"} and opening is not None and helds[k0]["time"] == opening
                     _by_place(here, beams, sp, length)
                 for k_i, staff, j, ev, dirs, marks in read:
                     vs = _voices(ev, L.staves[staff].sp, single_staff_part=len(pl.staves) == 1,
@@ -1810,9 +1827,9 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                         all_durs.update(e.dur for e in evs)
                 measures.append(m)
             built.append(measures)
-        return built, all_durs, fit
+        return built, all_durs, fit, plain
 
-    built, all_durs, _ = build(_page_meter(rd, build))
+    built, all_durs, *_ = build(_page_meter(rd, build))
 
     # ties: a tied note's partner is the next note of its voice with the same step and octave (this bar or next);
     # the page then has to agree (_drawn_ties)
