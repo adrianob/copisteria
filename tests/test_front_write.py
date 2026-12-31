@@ -490,3 +490,43 @@ def test_hairpins_of_both_hands_at_once_keep_their_own_ends(monkeypatch):
     ends = {n: at for kind, n, at, _ in marks if kind == "stop"}
     starts = {n: (kind, at) for kind, n, at, _ in marks if kind != "stop"}
     assert sorted((*starts[n], ends[n]) for n in starts) == [("crescendo", 0, 3.5), ("diminuendo", 2, 7)]
+
+
+def _bar(notes, beams=(), numbers=(), lost=(), length=2):
+    """Notes (x, y, type, stem) of a bar settled by its arithmetic: (onset, tuplet) of each, None where it is not."""
+    from types import SimpleNamespace
+    events = [write.Event(x=x, kind="note", typ=typ, stem=stem, seen=(x, y, 0.0, 0.0, 0.0), si=0) for x, y, typ, stem in notes]
+    drawn = [SimpleNamespace(box=(a, y, b, y + 2), cy=y + 1) for a, b, y in beams]
+    marks = [[SimpleNamespace(cx=x) for x in xs] for xs in (numbers, lost)]
+    if not write._adds_up(events, drawn, marks[0], 10.0, Fraction(length), marks[1]):
+        write._beams_fill(events, drawn, marks[0], 10.0, Fraction(length))
+    return [None if e.at is None else (e.at, e.tup) for e in events]
+
+
+def _run(n, x0=0, y=100, typ="16th", stem="up", step=30):
+    return [(x0 + step * k, y, typ, stem) for k in range(n)]
+
+
+def test_a_bar_whose_values_add_up_is_read_as_printed():
+    assert _bar(_run(8), [(0, 220, 60)]) == [(Fraction(k, 4), "none") for k in range(8)]
+    # twelve in the time of eight: triplets, though no number says so
+    assert _bar(_run(12), [(0, 160, 60), (185, 340, 60)]) == [(Fraction(k, 6), "3/2") for k in range(12)]
+    assert _bar(_run(7), [(0, 190, 60)]) == [None] * 7
+
+
+def test_a_number_makes_the_triplet():
+    three = _run(3, typ="eighth")
+    assert _bar(three + [(100, 100, "quarter", "up")], [(0, 70, 60)], numbers=[30]) == \
+        [(Fraction(k, 3), "3/2") for k in range(3)] + [(1, "none")]
+
+
+def test_a_triplet_that_lacks_a_note_is_not_two_eighths():
+    two = [(0, 100, "eighth", "up"), (60, 100, "eighth", "up"), (100, 100, "quarter", "up")]
+    assert _bar(two, [(0, 70, 60)])[1] == (Fraction(1, 2), "none")
+    assert _bar(two, [(0, 70, 60)], lost=[30]) == [None] * 3
+
+
+def test_an_accompaniment_that_fills_the_bar_is_settled_on_its_own():
+    melody = [(0, 30, "eighth", "up"), (75, 30, "quarter", "up")]                # the rest of it was not found
+    got = _bar(melody + _run(12, y=200), [(0, 160, 160), (185, 340, 160)])
+    assert got == [None, None] + [(Fraction(k, 6), "3/2") for k in range(12)]

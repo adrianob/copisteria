@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import combinations
 
 from . import front
 from .read import Reading
@@ -1034,6 +1035,147 @@ RUN_MIN = 5                 # notes under one beam that may be an unusual group
 RUN_DENSE = 4               # ... at most this many times as many as their value says
 
 
+SAME_COLUMN = 1.3            # heads and rests this close in x may still be one chord with a second in it
+MANY_GROUPS = 8              # beamed groups of a bar tried both as they are and as triplets
+TUPLET_NUMBER = 1.5          # reach of a tuplet's number from its notes in x (staff spaces)
+
+
+def _under_beams(timed: list[Event], beams: list, sp: float) -> list[list[Event]]:
+    """The notes of each beam, by where their stems meet it. A head without one stem that is its own may have two, one
+    to a beam above and one to a beam below."""
+    under: dict[int, list[Event]] = {}
+    for e in timed:
+        if e.kind != "note" or e.typ not in BEAM_LEVEL:
+            continue
+        best: dict[str, tuple] = {}
+        for k, b in enumerate(beams):
+            side = "up" if b.cy < e.seen[1] else "down"
+            if e.stem and e.stem != side:
+                continue
+            # a stem up is at the head's right side and meets a beam above it, a stem down at its left
+            stem, away = e.x + (0.6 if side == "up" else -0.6) * sp, abs(e.seen[1] - b.cy) / sp
+            past = max(0.0, b.box[0] - stem, stem - b.box[2]) / sp
+            if past <= BEAM_REACH and away <= 8 and (side not in best or (round(past, 1), away) < best[side][:2]):
+                best[side] = round(past, 1), away, k
+        for *_, k in best.values():
+            under.setdefault(k, []).append(e)
+    return list(under.values())
+
+
+def _settle(e: Event, at: Fraction, triplet: bool) -> None:
+    e.at, e.tup = at, "3/2" if triplet else "none"
+    e.onset, e.onset_p, e.dist = float(at), 1.0, None
+    if e.seen is not None:
+        e.seen = (*e.seen[:2], e.onset, 1.0, *e.seen[4:])
+
+
+def _adds_up(events: list[Event], beams: list, numbers: list, sp: float, bar_len: Fraction, lost: list = ()) -> bool:
+    """Arithmetic of the printed values: read from left to right, each column lasts as long as its shortest note, and
+    a bar whose columns fill its meter exactly, with every longer note ending where another begins, is read right.
+    Beamed groups of three, six, ... equal notes may be triplets; they are when only that makes the bar add up, or
+    a number is printed at them. The onsets and tuplets are then settled (True). A bar that fits in no way, or in
+    several that nothing tells apart, is left alone. ``lost``: the marks of tuplets seen without their numbers, which
+    say that a pair of notes had a third."""
+    timed = sorted((e for e in events if e.kind in ("note", "rest") and e.grace == "none" and not e.copied), key=lambda e: e.x)
+    if len(timed) < 3 or any(e.kind == "mrest" for e in events):
+        return False
+    columns: list[list[Event]] = []
+    for e in timed:
+        if columns and e.x - columns[-1][0].x <= SAME_COLUMN * sp:
+            columns[-1].append(e)
+        else:
+            columns.append([e])
+    value = lambda e: _duration(e.typ, e.dots, "none")                                          # noqa: E731
+    able = []
+    for run in _under_beams(timed, beams, sp):
+        places = [c for c in columns if any(e is r for e in c for r in run)]
+        numbered = any(run[0].x - TUPLET_NUMBER * sp <= n.cx <= run[-1].x + TUPLET_NUMBER * sp for n in numbers)
+        if len(places) % 3 == 0 and len({(e.typ, e.dots) for e in run}) == 1:
+            able.append((run, numbered))
+        elif len(places) == 2 and any(places[0][0].x - sp <= m.cx <= places[1][0].x + sp for m in [*numbers, *lost]):
+            return False                            # a triplet of which one note was not found
+    if len(able) > MANY_GROUPS:
+        return False
+
+    def fits(triplets: list[list[Event]]) -> list[Fraction] | None:
+        short = {id(e) for run in triplets for e in run}
+        lasts = lambda e: value(e) * (Fraction(2, 3) if id(e) in short else 1)                  # noqa: E731
+        starts, now = [], Fraction(0)
+        for c in columns:
+            starts.append(now)
+            now += min(lasts(e) for e in c)
+        if now != bar_len:
+            return None
+        ends = {*starts, bar_len}
+        return starts if all(at + lasts(e) in ends for at, c in zip(starts, columns) for e in c) else None
+
+    must = [run for run, numbered in able if numbered]
+    free = [run for run, numbered in able if not numbered]
+    found = []
+    for size in range(len(free) + 1):
+        for some in combinations(free, size):
+            starts = fits(must + list(some))
+            if starts is not None:
+                found.append((starts, must + list(some)))
+        if found:
+            break                                   # the fewest unmarked triplets
+    if len(found) != 1:
+        return False
+    starts, triplets = found[0]
+    short = {id(e) for run in triplets for e in run}
+    for at, c in zip(starts, columns):
+        for e in c:
+            _settle(e, at, id(e) in short)
+    return True
+
+
+UNEVEN = 1.7                 # the widest step between them, over the usual one
+CHAIN_MIN = 6                # notes that fill a bar under beams alone
+
+
+def _beams_fill(events: list[Event], beams: list, numbers: list, sp: float, bar_len: Fraction) -> None:
+    """One beamed group after the other, all of one value, that fill the bar exactly (as they are, or all as
+    triplets) while other voices move otherwise: an accompaniment. Its onsets are settled, the others are not."""
+    timed = [e for e in events if e.kind == "note" and e.grace == "none" and not e.copied]
+    if not timed:
+        return
+    first = min(e.x for e in timed)
+    by_value: dict[str, list] = {}
+    for run in _under_beams(timed, beams, sp):
+        columns: list[list[Event]] = []
+        for e in sorted(run, key=lambda e: e.x):
+            if columns and e.x - columns[-1][0].x <= SAME_COLUMN * sp:
+                columns[-1].append(e)
+            else:
+                columns.append([e])
+        if len({(e.typ, e.dots) for e in run}) == 1 and not run[0].dots:
+            by_value.setdefault(run[0].typ, []).append(columns)
+    for typ, runs in by_value.items():
+        runs.sort(key=lambda r: r[0][0].x)
+        length = TYPE_QUARTERS[typ]
+        found = []
+        for size in range(1, len(runs) + 1) if len(runs) <= MANY_GROUPS else ():
+            for some in combinations(runs, size):
+                chain = [c for r in some for c in r]
+                n = len(chain)
+                if n < CHAIN_MIN or chain[0][0].x - first > SAME_COLUMN * sp or \
+                        any(a[0].x >= b[0].x for a, b in zip(chain, chain[1:])):
+                    continue
+                steps = sorted(b[0].x - a[0].x for a, b in zip(chain, chain[1:]))
+                if steps[-1] > UNEVEN * steps[len(steps) // 2]:
+                    continue                        # something of another kind stands in between
+                plain = n * length == bar_len
+                numbered = any(chain[0][0].x - TUPLET_NUMBER * sp <= m.cx <= chain[-1][0].x + TUPLET_NUMBER * sp for m in numbers)
+                if plain and not numbered or n * length * 2 == bar_len * 3 and all(len(r) % 3 == 0 for r in some):
+                    found.append((chain, plain))
+        if len(found) != 1 or any(e.at is not None for c in found[0][0] for e in c):
+            continue
+        chain, plain = found[0]
+        for k, c in enumerate(chain):
+            for e in c:
+                _settle(e, bar_len * k / len(chain), not plain)
+
+
 def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) -> None:
     """What the page itself says about the onsets of a bar's notes (all staves of a part): heads in one column are struck
     together, so the surest reading among them is everyone's; an evenly spaced beamed group with too many notes for its
@@ -1041,6 +1183,7 @@ def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) ->
     its neighbours in time as it does in x. The decode then works on what these leave possible."""
     import numpy as np
     G = 48
+    settled = [e for e in events if e.kind == "note" and e.at is not None]
     notes = sorted((e for e in events if e.kind == "note" and e.grace == "none" and e.dist is not None), key=lambda e: e.x)
     columns: list[list[Event]] = []
     for e in notes:
@@ -1086,7 +1229,7 @@ def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) ->
                 or sum(map(sure, run)) / n >= PLACE_SURE:
             continue
         after = next((e for e in notes if e.voice == voice and e.x > run[-1].x and abs(e.seen[1] - run[-1].seen[1]) < 8 * sp), None)
-        others = [e for e in notes if sure(e) >= PLACE_SURE and all(e is not o for o in run)]
+        others = settled + [e for e in notes if sure(e) >= PLACE_SURE and all(e is not o for o in run)]
         joint = run[0].dist["joint"]
         lo, hi, _ = between(run[0].x, len(joint) - 1, others)
         if lo > hi or joint[lo:hi + 1].sum() < 1e-3:
@@ -1103,7 +1246,7 @@ def _by_place(events: list[Event], beams: list, sp: float, bar_len: Fraction) ->
         for k, e in enumerate(run):
             e.at, e.tup = start + span * k / n, f"{n}/{inside.numerator}"
 
-    marks = [e for e in notes if sure(e) >= PLACE_SURE]
+    marks = settled + [e for e in notes if sure(e) >= PLACE_SURE]
     said: dict = {}                     # what is left when the rest is ruled out is no surer than it was before
     for col in columns:
         if any(e.at is not None for e in col) or sure(col[0]) >= PLACE_SURE:
@@ -1642,8 +1785,21 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                     k0, staff0, j0 = read[0][:3]
                     beams = [b for _, staff, j, *_ in read for b in L.syms
                              if b.staff == staff and b.bar == j and _real(rd, b.i) and _cls(rd, b.i) == "beam"]
-                    _by_place([e for x in read for e in x[3] if not e.copied], beams, L.staves[staff0].sp,
-                              _time_len(helds[k0]["time"]))
+                    here, sp = [e for x in read for e in x[3] if not e.copied], L.staves[staff0].sp
+                    length = _time_len(helds[k0]["time"])
+                    numbers = [b for _, staff, j, *_ in read for b in L.syms
+                               if b.staff == staff and b.bar == j and _real(rd, b.i) and _cls(rd, b.i) == "tupletNum"]
+                    lost = [b for _, staff, j, *_ in read for b in L.syms
+                            if b.staff == staff and b.bar == j and b.cls.startswith("tuplet_")]
+                    # both hands together, or each on its own (three notes against two add up in neither's columns)
+                    if not _adds_up(here, beams, numbers, sp, length, lost) and len(read) > 1:
+                        for _, staff, _, ev, *_ in read:
+                            _adds_up(ev, [b for b in beams if b.staff == staff],
+                                     [n for n in numbers if n.staff == staff], sp, length, lost)
+                            _beams_fill(ev, [b for b in beams if b.staff == staff],
+                                        [n for n in numbers if n.staff == staff], sp, length)
+                        _beams_fill(here, beams, numbers, sp, length)
+                    _by_place(here, beams, sp, length)
                 for k_i, staff, j, ev, dirs, marks in read:
                     vs = _voices(ev, L.staves[staff].sp, single_staff_part=len(pl.staves) == 1,
                                  bar_len=_time_len(helds[k_i]["time"]), score=fit)
