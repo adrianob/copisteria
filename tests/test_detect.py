@@ -37,6 +37,9 @@ def test_a_page_whose_ink_staff_space_is_half_is_read_at_the_measure_boxes_size(
     class Fake:
         prepare = staticmethod(lambda im, imgsz: (imgsz, 1.0))
 
+        def run_page(self, imgsz, s, dets=None):
+            return dets or self.run_array(imgsz, s)
+
         def run_array(self, imgsz, s):
             sizes.append(imgsz)
             return measures(8.9) if imgsz == 2048 else measures(8.9)[:2]
@@ -58,6 +61,9 @@ def test_a_page_read_at_the_first_reads_size_is_read_once(tmp_path, monkeypatch)
     class Fake:
         prepare = staticmethod(lambda im, imgsz: (imgsz, 1.0))
 
+        def run_page(self, imgsz, s, dets=None):
+            return dets or self.run_array(imgsz, s)
+
         def run_array(self, imgsz, s):
             sizes.append(imgsz)
             return measures(7.25)
@@ -67,3 +73,27 @@ def test_a_page_read_at_the_first_reads_size_is_read_once(tmp_path, monkeypatch)
     monkeypatch.setattr("copisteria.vision.page.staves.find_staves", lambda im: SimpleNamespace(spacing=7.25))
     _, imgsz = pipeline.detections(png, want_size=True)
     assert imgsz == 2048 and sizes == [2048]
+
+
+def box(cls, conf, x, y, w=10, h=10):
+    return {"cls": cls, "conf": conf, "xyxy": [x - w / 2, y - h / 2, x + w / 2, y + h / 2]}
+
+
+def test_a_note_hidden_by_the_box_of_its_bar_is_found_on_the_page_without_bar_lines():
+    dets = [box("measure", 1.0, 100, 50, 200, 40), box("note_quarter", 1.0, 40, 50)]
+    again = [box("note_quarter", 1.0, 41, 50), box("note_half", 0.6, 103, 50), box("note_half", 0.6, 150, 50),
+             box("beam", 1.0, 100, 50), box("rest_quarter", 0.95, 160, 30), box("note_quarter", 0.95, 195, 50)]
+    found = detect.hidden(dets, again, [(195.0, 205.0)], 10.0)
+    assert [(d["cls"], d["conf"]) for d in found] == [("note_half", 0.6), ("rest_quarter", 0.95)]
+
+
+def test_a_note_and_the_tuplet_centred_on_it_are_both_there():
+    import torch
+
+    from copisteria.detector.small.arch2 import split_groups
+    group = torch.tensor([False, False, True])
+    p = torch.tensor([[0.48, 0.01, 0.51], [0.99, 0.005, 0.005], [0.02, 0.03, 0.95]])
+    conf, cls, src = split_groups(p, group)
+    assert cls.tolist() == [0, 0, 2, 2] and src.tolist() == [0, 1, 2, 0]
+    assert conf[0] == conf[3] and round(float(conf[0]), 2) == 0.99
+    assert split_groups(p, None)[1].tolist() == [2, 0, 2]

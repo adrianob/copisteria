@@ -101,7 +101,30 @@ class RelationalDecoder(nn.Module):
         return self.enc(tok, src_key_padding_mask=pad_mask)
 
 
+SHARED_MIN = 0.1            # a group and a symbol that each have this much of a cell are both there
+
+
+def split_groups(p, group):
+    """Classes of the candidates, [n, C] probabilities -> (score, class, candidate index). The box of a tuplet, a bar
+    or a slur may be centred on a symbol: a tuplet's is, on its middle note, when that note's head lies midway between
+    the outer ones. Both then have the same cell, and training gave the cell either class: the two probabilities share
+    what is certain. Such a cell holds both, each as sure as the two together. ``group``: a bool per class, those
+    whose boxes span others (None: no split)."""
+    pc, cls = p.max(-1)
+    src = torch.arange(len(p), device=p.device)
+    if group is None or not len(p):
+        return pc, cls, src
+    pg, cg = p.masked_fill(~group, 0.0).max(-1)
+    ps, cs = p.masked_fill(group, 0.0).max(-1)
+    both = (pg >= SHARED_MIN) & (ps >= SHARED_MIN)
+    pc = torch.where(both, pg + ps, pc)
+    cls = torch.where(both, cs, cls)
+    return torch.cat([pc, pc[both]]), torch.cat([cls, cg[both]]), torch.cat([src, src[both]])
+
+
 class PeakRelational(Base):
+    group_cls = None            # which classes span others (Detector sets it: only it knows the names)
+
     def __init__(self, n_cls, widths=(24, 48, 96, 176, 256), depths=(1, 2, 3, 2), fpn=64, hd=64, d=96, layers=2, roi=3,
                  n_neg=192, k_infer=2000):
         super().__init__(n_cls)
@@ -194,9 +217,10 @@ class PeakRelational(Base):
             cy, cx = (idx // W)[None], (idx % W)[None]
             cls_logit, ref, attr, r = self._run({k: v[b:b + 1] for k, v in out.items()}, cy, cx, torch.zeros_like(cy, dtype=torch.bool))
             p = torch.softmax(cls_logit[0].float(), -1)
-            pc, cls = p[:, :self.n_cls].max(-1)
+            pc, cls, src = split_groups(p[:, :self.n_cls], self.group_cls)
+            s, cy, cx, attr = s[src], cy[:, src], cx[:, src], attr[:, src]
             score = s * pc
-            r = r[0].float() + ref[0].float()[:, [2, 3, 0, 1]]
+            r = (r[0].float() + ref[0].float()[:, [2, 3, 0, 1]])[src]
             w = torch.exp(r[:, 0]) * self.stride; h = torch.exp(r[:, 1]) * self.stride
             x = (cx[0].float() + r[:, 2]) * self.stride; y = (cy[0].float() + r[:, 3]) * self.stride
             boxes = torch.stack([x - w / 2, y - h / 2, x + w / 2, y + h / 2], 1)

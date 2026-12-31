@@ -100,7 +100,7 @@ def _reading(L, tok):
 
 def test_write_one_bar():
     dets = staff_row(100, [0, 200]) + [det("note_quarter", (50, 115, 60, 125), staff_position=0),
-                                      det("note_quarter", (100, 115, 110, 125), staff_position=2),
+                                      det("note_quarter", (100, 105, 110, 115), staff_position=2),
                                       det("meterSig_2_4", (20, 100, 30, 140))]
     L = front.build(dets, 300, 300)
     tok = {}
@@ -123,7 +123,7 @@ def test_write_one_bar():
     assert root.findtext(".//key/fifths") == "-1" and root.findtext(".//time/beats") == "2"
 
 
-def _tied_bar(curves, ties=(1.0, 0.0, 0.0, 0.0)):
+def _tied_bar(curves, ties=(1.0, 0.0, 0.0, 0.0), voices=(1, 1, 1, 1)):
     """One 4/4 bar of four quarter Bs, the first read as tied, with these curves drawn; its notes as written."""
     xs = (40, 80, 120, 160)
     dets = staff_row(100, [0, 200]) + [det("meterSig_4_4", (10, 100, 20, 140))]
@@ -140,8 +140,8 @@ def _tied_bar(curves, ties=(1.0, 0.0, 0.0, 0.0)):
         elif s.cls == "curve":
             tok[s.i] = {**real, "cls": {"v": "curve"}}
         else:
-            tok[s.i] = {**real, "cls": {"v": "note_quarter"}, "dots": {"v": 0}, "pos": {"v": 0}, "voice": {"v": 1},
-                        "tup": {"v": "none"}, "alter": {"v": 0}, "grace": {"v": "none"}, "chord": 0.0,
+            tok[s.i] = {**real, "cls": {"v": "note_quarter"}, "dots": {"v": 0}, "pos": {"v": 0},
+                        "voice": {"v": voices[xs.index(round(s.cx))]}, "tup": {"v": "none"}, "alter": {"v": 0}, "grace": {"v": "none"}, "chord": 0.0,
                         "tie": ties[xs.index(round(s.cx))]}
     root = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2])
     return root.findall(".//note")
@@ -157,6 +157,53 @@ def test_a_tie_needs_the_page_to_agree():
     notes = _tied_bar([(44, 126, 156, 134)])
     assert ties(notes) == [[], [], [], []]
     assert [s.get("type") for s in notes[0].findall("notations/slur")] == ["start"]
+
+
+def test_a_drawn_tie_is_one_whatever_the_heads_were_read_as():
+    ties = lambda notes: [[t.get("type") for t in n.findall("tie")] for n in notes]     # noqa: E731
+    none = (0.0,) * 4
+    assert ties(_tied_bar([(46, 125, 74, 131)], none)) == [["start"], ["stop"], [], []]
+    assert sorted(ties(_tied_bar([(46, 125, 74, 131)], none, (1, 2, 1, 2)))) == [[], [], ["start"], ["stop"]]
+    assert ties(_tied_bar([(46, 125, 74, 145)], none)) == [[], [], [], []]              # as tall as a slur
+
+
+def _line(symbols, key=0, bars=(0, 200, 400)):
+    """A line of bars whose symbols are (class, middle x, middle y, what was read as its position); the notes written."""
+    dets = staff_row(100, list(bars)) + [det(c, (x - 5, y - 5, x + 5, y + 5), 0.95) for c, x, y, _ in symbols]
+    L = front.build(dets, 500, 300)
+    tok = _tokens(L)
+    for s in L.syms:
+        if s.fam != "measure":
+            tok[s.i]["cls"], tok[s.i]["pos"]["v"] = {"v": s.cls}, symbols[s.det - len(bars) + 1][3]
+            tok[s.i]["alter"]["v"] = "key"
+        elif L.staves[0].bars.index(s.i):
+            tok[s.i]["key"]["v"] = tok[s.i]["clef"]["v"] = None
+        else:
+            tok[s.i]["key"]["v"] = key
+    notes = ET.fromstring(write.write(_reading(L, tok)).split("\n", 2)[2]).findall(".//note[pitch]")
+    return [n.findtext("pitch/step") + n.findtext("pitch/alter", "") + n.findtext("pitch/octave") for n in notes]
+
+
+def test_a_head_is_where_it_is_printed():
+    # on the middle line; three positions lower, read as far above; one off is the reading's to say
+    assert _line([("note_quarter", 50, 120, 0), ("note_quarter", 100, 135, 18), ("note_quarter", 150, 125, 0)]) == \
+        ["B4", "F4", "B4"]
+
+
+def test_a_clef_after_a_whole_bar_rest_is_for_the_next_bar():
+    assert _line([("mRest_measure", 100, 110, 0), ("clef_F4", 180, 115, 0), ("note_quarter", 300, 120, 0)]) == ["D3"]
+
+
+def test_a_line_without_a_key_signature_has_none():
+    note = ("note_quarter", 100, 120, 0)
+    assert _line([("clef_G2", 15, 120, 0), note], key=-3) == ["B4"]
+    assert _line([("clef_G2", 15, 120, 0), ("keySig_3f", 35, 120, 0), note], key=-3) == ["B-14"]
+    assert _line([note], key=-3) == ["B-14"]                                                  # the clef was not seen
+
+
+def test_a_key_signature_alone_in_the_bar_before_counts():
+    assert _line([("note_quarter", 100, 120, 0), ("keySig_0", 180, 120, 0), ("note_quarter", 300, 120, 0)], key=-3) == \
+        ["B-14", "B4"]
 
 
 def test_chord_member_joins_nearest_root():

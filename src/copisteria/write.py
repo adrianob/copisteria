@@ -26,6 +26,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+from . import front
 from .read import Reading
 from .vocab import TYPE_QUARTERS, key_alter
 
@@ -321,7 +322,60 @@ def _bar_state(rd: Reading, staff: int, bar: int, prev: dict) -> dict:
         for k in ("key", "time", "clef"):
             if r[k]["v"] is not None:
                 state[k] = r[k]["v"]
+        if r["key"]["v"] is None and bar > 0:
+            shown = _key_shown(rd, staff, bar)
+            if shown is not None:
+                state["key"] = shown
     return state
+
+
+def _key_shown(rd: Reading, staff: int, bar: int) -> int | None:
+    """The key signature printed between the last note of the bar before and the first of this one, if any."""
+    def signs(b):
+        syms = sorted((s for s in rd.layout.syms if s.staff == staff and s.bar == b and _real(rd, s.i)), key=lambda s: s.cx)
+        music = [s.cx for s in syms if _fam(_cls(rd, s.i)) in ("note", "rest", "mRest", "multiRest")]
+        return [(s.cx, _cls(rd, s.i)) for s in syms if _fam(_cls(rd, s.i)) == "keySig"], music
+
+    here, music = signs(bar)
+    found = [c for x, c in here if not music or x < music[0]]
+    if not found:
+        before, music = signs(bar - 1)
+        found = [c for x, c in before if music and x > music[-1]]
+    if not found:
+        return None
+    kind = found[-1][len("keySig_"):]
+    return 0 if kind == "0" else int(kind[:-1]) * (1 if kind[-1] == "s" else -1)
+
+
+def _opens_plain(rd: Reading, staff: int) -> bool:
+    """A staff's line begins with its clef and no key signature: every line prints the key it is in, so this one is
+    in none."""
+    L = rd.layout
+    st = L.staves[staff]
+    first = [s for s in L.syms if s.staff == staff and s.bar == 0 and s.fam != "measure"]
+    clefs = [s for s in first if s.fam == "clef" and s.p >= 0.9 and s.cx < st.x0 + 6 * st.sp]
+    music = [s.box[0] for s in first if s.fam in ("note", "rest", "mRest", "multiRest") and _real(rd, s.i)]
+    if not clefs or not music:
+        return False
+    clef = min(clefs, key=lambda s: s.cx)
+    # any trace of a sign right after the clef leaves it open; an accidental of the first note is nearer to that
+    return not any(s.fam == "keySig" or s.fam == "accid" and s.box[2] < min(music) - 2 * st.sp
+                   for s in first if clef.cx < s.cx < min(music))
+
+
+def _shared_keys(rd: Reading, staves: list[tuple[int, int, int, int]], opens: bool) -> list[int]:
+    """The key of a bar on the staves of one part, which all have the same: (staff, bar, key carried here, key read)
+    of each -> its keys. A staff that shows a change speaks for one that shows none, and a line that begins without
+    a key signature on any of them has none."""
+    keys = [k for *_, k in staves]
+    if opens and any(keys) and all(_opens_plain(rd, staff) for staff, *_ in staves):
+        return [0] * len(keys)
+    shown = {k for staff, bar, was, k in staves if k != was and
+             any(s.fam == "keySig" and _real(rd, s.i) for s in rd.layout.syms
+                 if s.staff == staff and s.bar in (bar - 1, bar))}
+    if len(shown) == 1 and len({was for _, _, was, _ in staves}) == 1:
+        return [*shown] * len(keys)
+    return keys
 
 
 def _texts_near(texts, box, sp):
@@ -381,6 +435,26 @@ def _write_hairpins(meas, L, staves: list, bar_end: Fraction, units) -> None:
             _direction(meas, (x, kind, (way, number), below), k + 1 if len(staves) > 1 else None, units(at))
 
 
+POS_OFF = 1.5           # staff positions a head's reading may be off its printed height ...
+POS_OFF_FAR = 0.15      # ... or this share of its distance from the middle line, where ledger lines run wider
+POS_UNSURE = 0.6        # a reading less sure than this has no say against the height
+
+
+def _printed_pos(L, s, read: dict) -> int:
+    """A head's staff position: the reading's, unless the head is printed elsewhere. The position is read by its look,
+    and now and then as anything at all (a note three lines under its staff as one on ten ledger lines); its height
+    between the staff's own lines, and in its bar's box, says where it is."""
+    st = L.staves[s.staff]
+    _, y0, y1, sp = front._band(L.syms, st, s.cx)
+    heights = [(st.mid - s.cy) / (st.sp / 2), ((y0 + y1) / 2 - s.cy) / (sp / 2)]
+    pos = read["v"]
+    off = min(abs(pos - h) for h in heights)
+    far = max(POS_OFF, POS_OFF_FAR * abs(heights[0]))
+    if off <= (far if read.get("p", 1.0) >= POS_UNSURE else 0.75) or abs(heights[0] - heights[1]) > 1:
+        return pos
+    return round(heights[0] if L.ink else heights[1])
+
+
 def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tuple[list[Event], list, dict]:
     """The bar's events, plus its directions [(x, kind, payload)] and bar-line marks."""
     L = rd.layout
@@ -389,7 +463,8 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
     syms = [s for s in L.syms if s.staff == staff and s.bar == bar and _real(rd, s.i) and s.fam != "measure"]
     syms.sort(key=lambda s: s.cx)
     clef_changes = sorted((s.cx, _clef_of_cls(_cls(rd, s.i))) for s in syms if _fam(_cls(rd, s.i)) == "clef")
-    notes_x = [s.cx for s in syms if _fam(_cls(rd, s.i)) in ("note", "rest")]
+    # a clef after a whole-bar rest is for the bars that follow, as one after the last note
+    notes_x = [s.cx for s in syms if _fam(_cls(rd, s.i)) in ("note", "rest", "mRest", "multiRest")]
     first_x = min(notes_x) if notes_x else math.inf
     mid_clefs = [(x, c) for x, c in clef_changes if x > first_x]
     events: list[Event] = []
@@ -407,7 +482,7 @@ def _events(rd: Reading, staff: int, bar: int, clef: str, key: int, texts) -> tu
             for x, cc in mid_clefs:
                 if x < s.cx:
                     cur = cc
-            pos = r["pos"]["v"]
+            pos = _printed_pos(L, s, r["pos"])
             step, octv = _pitch(cur, pos)
             alt = r["alter"]["v"]
             alt = key_alter(step, key) if alt == "key" else alt
@@ -601,17 +676,58 @@ def _voices(events: list[Event], sp: float, single_staff_part: bool = True,
 
 
 TIE_RISE = 2.0                  # how far a tie's curve may lie above / below its notehead (staff spaces)
+def _untied(rd: Reading, measures: list, k_i: int, known: set) -> list[tuple]:
+    """Notes of a part's staff that have no partner to be tied to (``known``: the ids of those that have), each with
+    the next note on its line, in whatever voices the two were read, as pairs for _drawn_ties. The last notes of a
+    system go with the first ones of the next. Not where the voice of both has another note in between: a curve there
+    is a slur over a note and its neighbour."""
+    sym = rd.layout.syms
+    heads: dict[int, list[Event]] = {}                         # staff on the page -> its heads
+    for m in measures:
+        st = m["staves"][k_i] if k_i < len(m["staves"]) else None
+        for evs in st["voices"].values() if st else ():
+            heads.setdefault(st["staff"], []).extend(
+                e for e in evs if e.kind == "note" and e.grace == "none" and not e.copied and e.si >= 0)
+    pairs = []
+    lines = sorted(heads)
+    for es in heads.values():
+        es.sort(key=lambda e: sym[e.si].cx)
+    for n, staff in enumerate(lines):
+        es, sp = heads[staff], rd.layout.staves[staff].sp
+        after = heads[lines[n + 1]] if n + 1 < len(lines) else []
+        after = [f for f in after if sym[f.si].cx - sym[after[0].si].cx < 1.5 * sp]
+        for i, e in enumerate(es):
+            inside: set[tuple] = set()                             # voices by their stems too: the reading may merge two
+            for f in es[i + 1:]:
+                if sym[f.si].cx - sym[e.si].cx < 1.5 * sp:
+                    continue                                       # struck together
+                if (f.step, f.octave) == (e.step, e.octave):
+                    if id(e) not in known and not ((f.voice, f.stem) == (e.voice, e.stem) and (e.voice, e.stem) in inside) and "artic_stacc" not in f.marks:
+                        pairs.append((e, f, False, False))
+                    break
+                inside.add((f.voice, f.stem))
+            else:
+                same = [f for f in after if (f.step, f.octave) == (e.step, e.octave)]
+                if same and id(e) not in known and (e.voice, e.stem) not in inside:
+                    pairs.append((e, same[0], False, False))
+    return pairs
+
+
+TIE_FLAT = 1.5                  # a curve that makes a tie of notes not read as tied is no taller than this ...
+TIE_NEAR = 1.2                  # ... no further above / below the head ...
+TIE_CURVE_P = 0.8               # ... and this sure
 TIE_FAR = 6.0                   # a partner further on than this, and not the next note, is not a tie's (staff spaces)
 
 
 def _drawn_ties(rd: Reading, pairs: list) -> set:
-    """Which of the read ties (tied note, partner or None, whether the partner is the voice's next note) the page
-    draws. The tie head is read note by note and fires on chord notes under a slur, whose partner is then found
+    """Which of the ties (tied note, partner or None, whether the partner is the voice's next note, whether the note
+    was read as tied) the page draws. The tie head is read note by note and fires on chord notes under a slur, whose partner is then found
     bars later. A tie is kept when a curve starts beside its notehead and ends at its partner's (or runs off the
     system's end, for a partner on the next one); each curve is one tie's, the closest pairs first, so a chord's
     ties each take the curve beside their own head. With no such curve a tie goes only on evidence against it --
     a partner far on that is not the next note, or a curve starting at the note that ends elsewhere (the slur):
-    a short tie between close notes is often not detected."""
+    a short tie between close notes is often not detected. A note that was not read as tied is, when a flat curve
+    goes from its head to the voice's next note, and that is the same: nothing else is drawn like that."""
     L = rd.layout
     sym = L.syms
     curves = [s for s in sym if s.staff >= 0 and _real(rd, s.i) and _cls(rd, s.i) == "curve"]
@@ -622,7 +738,7 @@ def _drawn_ties(rd: Reading, pairs: list) -> set:
                 a.box[0] - reach * sp <= c.box[0] <= a.box[2] + 1.5 * sp)
 
     edges = []
-    for n, (e, f, _) in enumerate(pairs):
+    for n, (e, f, _, was_read) in enumerate(pairs):
         if f is None or e.si < 0 or f.si < 0:
             continue
         a, z = sym[e.si], sym[f.si]
@@ -635,14 +751,17 @@ def _drawn_ties(rd: Reading, pairs: list) -> set:
                 continue                                # to the next system: it runs off this one's end
             if not across and not z.box[0] - 1.5 * sp <= c.box[2] <= z.box[2] + 0.5 * sp:
                 continue
-            edges.append(((abs(c.cy - a.cy) + abs(c.box[0] - a.box[2])) / sp, n, c.i))
+            if not was_read and (c.box[3] - c.box[1] > TIE_FLAT * sp or c.p < TIE_CURVE_P or
+                                 max(c.box[1] - a.cy, a.cy - c.box[3]) > TIE_NEAR * sp):
+                continue
+            edges.append((not was_read, (abs(c.cy - a.cy) + abs(c.box[0] - a.box[2])) / sp, n, c.i))
     kept, used = set(), set()
-    for _, n, c in sorted(edges):
+    for *_, n, c in sorted(edges):                     # a read tie takes its curve first
         if n not in kept and c not in used:
             kept.add(n)
             used.add(c)
-    for n, (e, f, nxt) in enumerate(pairs):
-        if n in kept or f is None:
+    for n, (e, f, nxt, was_read) in enumerate(pairs):
+        if n in kept or f is None or not was_read:
             continue
         if e.si < 0 or f.si < 0:
             if nxt:
@@ -1477,6 +1596,15 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                 sy = L.systems[s_i]
                 m = {"staves": [], "time": None, "key": None}
                 read, helds = [], {}
+                here = {}                                  # staff of the part -> its staff and bar on the page
+                for k_i, pos in enumerate(pl.staves):
+                    staff = place[s_i].get(pos)
+                    bars = [] if staff is None else [j for j, cc in enumerate(sy.columns[sy.staves.index(staff)]) if cc == c]
+                    if bars:
+                        here[k_i] = staff, bars[0]
+                keys = dict(zip(here, _shared_keys(rd, [
+                    (staff, j, state[k_i]["key"], _bar_state(rd, staff, j, state[k_i])["key"])
+                    for k_i, (staff, j) in here.items()], opens=c == 0)))
                 for k_i, pos in enumerate(pl.staves):
                     staff = place[s_i].get(pos)
                     if staff is None:                  # a staff this system hides
@@ -1488,7 +1616,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                         m["staves"].append(None)
                         continue
                     j = bars[0]
-                    state[k_i] = _bar_state(rd, staff, j, state[k_i])
+                    state[k_i] = _bar_state(rd, staff, j, state[k_i]) | {"key": keys[k_i]}
                     if first[k_i]:
                         first[k_i] = False
                         if opening is not None:
@@ -1532,7 +1660,7 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
 
     # ties: a tied note's partner is the next note of its voice with the same step and octave (this bar or next);
     # the page then has to agree (_drawn_ties)
-    pairs: list[tuple[Event, Event | None, bool]] = []
+    pairs: list[tuple[Event, Event | None, bool, bool]] = []
     for measures in built:
         for k_i in range(max((len(m["staves"]) for m in measures), default=0)):
             streams: dict[int, list[Event]] = {}
@@ -1556,12 +1684,14 @@ def write(rd: Reading, texts: list[dict] | None = None, title: str | None = None
                         if f.kind == "note" and f.step == e.step and f.octave == e.octave:
                             partner = f
                             break
-                    pairs.append((e, partner, partner is not None and groups[f_i] == groups[a_i] + 1))
+                    pairs.append((e, partner, partner is not None and groups[f_i] == groups[a_i] + 1, True))
+            pairs += _untied(rd, measures, k_i, {id(e) for e, f, *_ in pairs if f is not None})
     kept = _drawn_ties(rd, pairs)
-    for n, (e, partner, _) in enumerate(pairs):
-        if n not in kept:
-            e.tie = False
-        else:
+    for e, *_ in pairs:
+        e.tie = False
+    for n, (e, partner, *_) in enumerate(pairs):
+        if n in kept:
+            e.tie = True
             partner.tie_stop = True
             partner.alter = e.alter
 

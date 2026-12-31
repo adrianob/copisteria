@@ -59,11 +59,9 @@ def detections(png: Path, want_size: bool = False):
     arr, s = det.prepare(im, 2048)
     first = det.run_array(arr, s)
     imgsz = imgsz_for(staff_space(ink, measure_space(first)), max(im.width, im.height))
-    if imgsz == 2048:
-        dets = first
-    else:
+    if imgsz != 2048:
         arr, s = det.prepare(im, imgsz)
-        dets = det.run_array(arr, s)
+    dets = det.run_page(arr, s, dets=first if imgsz == 2048 else None)
     png.with_name(f"{png.stem}.dets_{tag}_{imgsz}.json").write_text(json.dumps(dets))
     return (dets, imgsz) if want_size else dets
 
